@@ -1,0 +1,1218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KCET Smart Campus Event Hub</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+    :root {
+      --bg-canvas: #0b1020;
+      --bg-surface: #11182c;
+      --bg-card: #16203a;
+      --border-subtle: rgba(148, 163, 184, 0.16);
+      --accent: #6366f1;
+      --accent-emerald: #10b981;
+    }
+
+    body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at 15% 0%, #172554 0%, #0b1020 45%, #070b16 100%);
+      color: #e2e8f0;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    .mono {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    }
+
+    .glass-panel {
+      background: rgba(17, 24, 44, 0.82);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border-subtle);
+    }
+
+    @keyframes tickerSlide {
+      0% { transform: translateY(8px); opacity: 0; }
+      100% { transform: translateY(0); opacity: 1; }
+    }
+
+    .animate-fade-in {
+      animation: tickerSlide 0.28s ease-out forwards;
+    }
+
+    @media print {
+      body * { visibility: hidden; }
+      #cert-print-area, #cert-print-area * { visibility: visible; }
+      #cert-print-area {
+        position: fixed;
+        inset: 0;
+        background: #ffffff !important;
+        color: #0f172a !important;
+        padding: 32px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="app" class="min-h-screen flex flex-col"></div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2.5 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const STORAGE_KEY = 'kcet_smart_campus_event_v1';
+
+      // Deterministic pseudo-random matrix generator for crisp SVG QR codes
+      function generateQrMatrix(seedText, size = 21) {
+        let hash = 2166136261;
+        for (let i = 0; i < seedText.length; i++) {
+          hash ^= seedText.charCodeAt(i);
+          hash = Math.imul(hash, 16777619);
+        }
+        const matrix = Array.from({ length: size }, () => Array(size).fill(false));
+
+        const drawFinder = (r0, c0) => {
+          for (let r = 0; r < 7; r++) {
+            for (let c = 0; c < 7; c++) {
+              const isBorder = r === 0 || r === 6 || c === 0 || c === 6;
+              const isCenter = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+              if (r0 + r < size && c0 + c < size) {
+                matrix[r0 + r][c0 + c] = isBorder || isCenter;
+              }
+            }
+          }
+        };
+
+        drawFinder(0, 0);
+        drawFinder(0, size - 7);
+        drawFinder(size - 7, 0);
+
+        let state = hash >>> 0;
+        for (let r = 0; r < size; r++) {
+          for (let c = 0; c < size; c++) {
+            const inTopLeft = r < 8 && c < 8;
+            const inTopRight = r < 8 && c >= size - 8;
+            const inBottomLeft = r >= size - 8 && c < 8;
+            if (inTopLeft || inTopRight || inBottomLeft) continue;
+            state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+            matrix[r][c] = ((state >>> 24) & 1) === 1;
+          }
+        }
+        return matrix;
+      }
+
+      function renderQrSvg(token, pxSize = 132) {
+        const matrix = generateQrMatrix(token, 21);
+        const rects = [];
+        for (let r = 0; r < matrix.length; r++) {
+          for (let c = 0; c < matrix[r].length; c++) {
+            if (matrix[r][c]) {
+              rects.push(`<rect x="${c}" y="${r}" width="1" height="1" fill="#0f172a"/>`);
+            }
+          }
+        }
+        return `
+          <svg viewBox="0 0 21 21" width="${pxSize}" height="${pxSize}" class="rounded-lg bg-white p-2 shadow-inner shrink-0" role="img" aria-label="QR Code for ${escapeHtml(token)}">
+            <rect width="21" height="21" fill="#ffffff"/>
+            ${rects.join('')}
+          </svg>
+        `;
+      }
+
+      function computeVerifyHash(payload) {
+        let h = 0x811c9dc5;
+        for (let i = 0; i < payload.length; i++) {
+          h ^= payload.charCodeAt(i);
+          h = Math.imul(h, 0x01000193);
+        }
+        return 'KCET-SIG-' + (h >>> 0).toString(16).toUpperCase().padStart(8, '0');
+      }
+
+      function escapeHtml(str = '') {
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function defaultState() {
+        return {
+          role: 'STUDENT', // 'STUDENT' | 'ORGANIZER'
+          activeTab: 'events', // 'events' | 'passes' | 'organizer' | 'teams'
+          isOnline: true,
+          currentUser: {
+            name: 'Suraj Chaubey',
+            email: 'suraj.chaubey@kcet.edu.in',
+            branch: 'B.Tech CSE',
+            year: '3rd Year',
+          },
+          searchQuery: '',
+          clubFilter: 'ALL',
+          skillFilter: 'ALL',
+          seatLocks: {}, // eventId -> timestamp lock
+          events: [
+            {
+              id: 'evt-codesprint',
+              title: 'KCET CodeSprint 2026 — 24h Hackathon',
+              clubName: 'KCET Tech Hub',
+              venue: 'Main Seminar Hall & CSE Lab 2',
+              date: '2026-12-22',
+              time: '09:30 AM',
+              capacity: 120,
+              registeredCount: 108,
+              checkedInCount: 14,
+              category: 'Hackathon',
+              certificatesIssued: false,
+            },
+            {
+              id: 'evt-cloud-ai',
+              title: 'Cloud-Native & Applied AI Workshop',
+              clubName: 'GDG on Campus KCET',
+              venue: 'Auditorium B',
+              date: '2026-12-26',
+              time: '02:00 PM',
+              capacity: 80,
+              registeredCount: 64,
+              checkedInCount: 0,
+              category: 'Workshop',
+              certificatesIssued: false,
+            },
+            {
+              id: 'evt-sec-ctf',
+              title: 'CyberShield Capture The Flag',
+              clubName: 'OWASP KCET Chapter',
+              venue: 'Innovation Block Room 304',
+              date: '2027-01-09',
+              time: '11:00 AM',
+              capacity: 60,
+              registeredCount: 59,
+              checkedInCount: 0,
+              category: 'Competition',
+              certificatesIssued: false,
+            },
+            {
+              id: 'evt-design-jam',
+              title: 'Product Design & Pitch Jam',
+              clubName: 'Design Collective KCET',
+              venue: 'Library Studio',
+              date: '2027-01-16',
+              time: '01:30 PM',
+              capacity: 50,
+              registeredCount: 28,
+              checkedInCount: 0,
+              category: 'Design',
+              certificatesIssued: false,
+            },
+          ],
+          registrations: [
+            {
+              id: 'reg-seed-1',
+              eventId: 'evt-codesprint',
+              eventTitle: 'KCET CodeSprint 2026 — 24h Hackathon',
+              studentName: 'Suraj Chaubey',
+              studentEmail: 'suraj.chaubey@kcet.edu.in',
+              teamName: 'Syntax Samurais',
+              skills: ['React', 'Python'],
+              qrToken: 'KCET-QR-8F4A21C9',
+              status: 'REGISTERED',
+              registeredAt: '2026-12-18T09:10:00Z',
+              checkedInAt: null,
+              certificateId: null,
+              verifyHash: null,
+            },
+          ],
+          offlineQueue: [], // { id, qrToken, scannedAt, device }
+          teams: [
+            {
+              id: 'team-1',
+              name: 'Syntax Samurais',
+              eventTitle: 'KCET CodeSprint 2026',
+              lead: 'Ananya Verma (CSE)',
+              members: 2,
+              maxMembers: 4,
+              neededSkills: ['UI/UX', 'Data/ML'],
+              pitch: 'Building an offline-first disaster triage mesh app with Edge AI.',
+              requested: false,
+            },
+            {
+              id: 'team-2',
+              name: 'Packet Riders',
+              eventTitle: 'CyberShield CTF',
+              lead: 'Rohan Gill (IT)',
+              members: 3,
+              maxMembers: 4,
+              neededSkills: ['Python', 'Data/ML'],
+              pitch: 'Automated log anomaly detector and exploit telemetry dashboard.',
+              requested: false,
+            },
+            {
+              id: 'team-3',
+              name: 'CampusPulse',
+              eventTitle: 'Product Design & Pitch Jam',
+              lead: 'Simran Kaur (ECE)',
+              members: 2,
+              maxMembers: 3,
+              neededSkills: ['React', 'UI/UX'],
+              pitch: 'Smart shuttle ETA & seat occupancy tracker for KCET.',
+              requested: false,
+            },
+          ],
+          activityFeed: [
+            { id: 'act-1', text: 'Harpreet S. registered for KCET CodeSprint 2026', time: '2m ago', type: 'reg' },
+            { id: 'act-2', text: 'Gate Scanner checked in 14 attendees at Main Seminar Hall', time: '6m ago', type: 'checkin' },
+            { id: 'act-3', text: 'CyberShield CTF hit 98% seat capacity', time: '14m ago', type: 'alert' },
+          ],
+          modal: {
+            registerEventId: null,
+            previewCertRegId: null,
+          },
+          verifyInput: '',
+          verifyResult: null,
+        };
+      }
+
+      function loadState() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return defaultState();
+          const parsed = JSON.parse(raw);
+          return { ...defaultState(), ...parsed, modal: { registerEventId: null, previewCertRegId: null } };
+        } catch (err) {
+          console.error('Failed to load state from localStorage:', err);
+          return defaultState();
+        }
+      }
+
+      let state = loadState();
+
+      function saveState() {
+        try {
+          const toSave = { ...state };
+          delete toSave.modal;
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
+        } catch (err) {
+          console.error('Failed to save state:', err);
+        }
+      }
+
+      function showToast(message, tone = 'info') {
+        const container = document.getElementById('toast-container');
+        if (!container) return;
+        const colors = {
+          success: 'border-emerald-500/60 bg-emerald-950/90 text-emerald-200',
+          warn: 'border-amber-500/60 bg-amber-950/90 text-amber-200',
+          error: 'border-rose-500/60 bg-rose-950/90 text-rose-200',
+          info: 'border-indigo-500/60 bg-slate-900/95 text-indigo-100',
+        };
+        const el = document.createElement('div');
+        el.className = `pointer-events-auto border rounded-xl px-4 py-3 text-sm shadow-2xl animate-fade-in flex items-start gap-2.5 ${colors[tone] || colors.info}`;
+        el.innerHTML = `<span class="mt-0.5 font-bold">${tone === 'success' ? '✓' : tone === 'warn' ? '!' : tone === 'error' ? '✕' : '•'}</span><span class="flex-1">${escapeHtml(message)}</span>`;
+        container.appendChild(el);
+        setTimeout(() => {
+          el.style.opacity = '0';
+          el.style.transition = 'opacity 0.25s ease';
+          setTimeout(() => el.remove(), 260);
+        }, 3400);
+      }
+
+      function pushActivity(text, type = 'info') {
+        state.activityFeed.unshift({
+          id: 'act-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+          text,
+          time: 'just now',
+          type,
+        });
+        state.activityFeed = state.activityFeed.slice(0, 12);
+      }
+
+      // Atomic-style seat lock & registration
+      function registerForEvent(eventId, teamName, skills) {
+        const evt = state.events.find((e) => e.id === eventId);
+        if (!evt) return showToast('Event not found.', 'error');
+
+        const now = Date.now();
+        if (state.seatLocks[eventId] && now - state.seatLocks[eventId] < 1200) {
+          return showToast('Seat lock active — retrying atomic slot check.', 'warn');
+        }
+        state.seatLocks[eventId] = now;
+
+        const existing = state.registrations.find(
+          (r) => r.eventId === eventId && r.studentEmail === state.currentUser.email && r.status !== 'CANCELLED'
+        );
+        if (existing) {
+          delete state.seatLocks[eventId];
+          return showToast(`You already hold a pass for ${evt.title}.`, 'warn');
+        }
+
+        if (evt.registeredCount >= evt.capacity) {
+          delete state.seatLocks[eventId];
+          return showToast('Registration blocked: Event reached full capacity.', 'error');
+        }
+
+        // Atomic increment
+        evt.registeredCount += 1;
+        const qrToken = 'KCET-QR-' + Math.random().toString(36).substring(2, 6).toUpperCase() + Math.floor(1000 + Math.random() * 9000);
+        const reg = {
+          id: 'reg-' + Date.now(),
+          eventId: evt.id,
+          eventTitle: evt.title,
+          studentName: state.currentUser.name,
+          studentEmail: state.currentUser.email,
+          teamName: (teamName || 'Solo Entry').trim(),
+          skills: skills.length ? skills : ['React'],
+          qrToken,
+          status: 'REGISTERED',
+          registeredAt: new Date().toISOString(),
+          checkedInAt: null,
+          certificateId: null,
+          verifyHash: null,
+        };
+        state.registrations.unshift(reg);
+        pushActivity(`${state.currentUser.name} locked a seat for ${evt.title}`, 'reg');
+        delete state.seatLocks[eventId];
+        state.modal.registerEventId = null;
+        state.activeTab = 'passes';
+        saveState();
+        showToast(`Pass issued! QR Token: ${qrToken}`, 'success');
+        render();
+      }
+
+      // Check-in (online immediate vs offline queued)
+      function processCheckIn(rawToken) {
+        const token = (rawToken || '').trim().toUpperCase();
+        if (!token) return showToast('Enter or select a QR token to check in.', 'warn');
+
+        if (!state.isOnline) {
+          const alreadyQueued = state.offlineQueue.some((q) => q.qrToken === token);
+          if (alreadyQueued) {
+            return showToast(`${token} is already queued for sync.`, 'warn');
+          }
+          state.offlineQueue.unshift({
+            id: 'q-' + Date.now(),
+            qrToken: token,
+            scannedAt: new Date().toISOString(),
+            device: 'Gate-Scanner-PWA',
+          });
+          pushActivity(`Offline scan queued: ${token}`, 'alert');
+          saveState();
+          showToast(`Offline Mode: Queued ${token} in local sync buffer.`, 'warn');
+          render();
+          return;
+        }
+
+        const reg = state.registrations.find((r) => r.qrToken.toUpperCase() === token);
+        if (!reg) {
+          return showToast(`Invalid QR token: ${token} not found.`, 'error');
+        }
+        if (reg.status === 'CHECKED_IN') {
+          return showToast(`${reg.studentName} is already checked in.`, 'warn');
+        }
+
+        reg.status = 'CHECKED_IN';
+        reg.checkedInAt = new Date().toISOString();
+        const evt = state.events.find((e) => e.id === reg.eventId);
+        if (evt) evt.checkedInCount += 1;
+
+        pushActivity(`Checked in ${reg.studentName} (${token})`, 'checkin');
+        saveState();
+        showToast(`Checked in ${reg.studentName} for ${reg.eventTitle}!`, 'success');
+        render();
+      }
+
+      function syncOfflineQueue() {
+        if (!state.isOnline) {
+          return showToast('Turn Online Mode ON before syncing the queue.', 'warn');
+        }
+        if (!state.offlineQueue.length) {
+          return showToast('Offline queue is already empty.', 'info');
+        }
+
+        let synced = 0;
+        let invalid = 0;
+        const remaining = [];
+
+        for (const item of state.offlineQueue) {
+          const reg = state.registrations.find((r) => r.qrToken.toUpperCase() === item.qrToken.toUpperCase());
+          if (!reg) {
+            invalid += 1;
+            continue;
+          }
+          if (reg.status !== 'CHECKED_IN') {
+            reg.status = 'CHECKED_IN';
+            reg.checkedInAt = item.scannedAt;
+            const evt = state.events.find((e) => e.id === reg.eventId);
+            if (evt) evt.checkedInCount += 1;
+            synced += 1;
+          }
+        }
+
+        state.offlineQueue = remaining;
+        pushActivity(`Synced ${synced} offline gate check-in(s) to ledger`, 'checkin');
+        saveState();
+        showToast(`Synced ${synced} check-in(s)${invalid ? `, ${invalid} unknown token(s) skipped` : ''}.`, 'success');
+        render();
+      }
+
+      function issueCertificatesForEvent(eventId) {
+        const evt = state.events.find((e) => e.id === eventId);
+        if (!evt) return;
+        let count = 0;
+        state.registrations.forEach((r) => {
+          if (r.eventId === eventId && !r.certificateId) {
+            const certId = 'KCET-CERT-' + evt.id.slice(-4).toUpperCase() + '-' + r.id.slice(-4).toUpperCase();
+            r.certificateId = certId;
+            r.verifyHash = computeVerifyHash(`${certId}|${r.studentName}|${r.eventTitle}`);
+            count += 1;
+          }
+        });
+        evt.certificatesIssued = true;
+        pushActivity(`Issued ${count} tamper-proof certificate(s) for ${evt.title}`, 'success');
+        saveState();
+        showToast(`Batch issued ${count} verifiable certificate(s).`, 'success');
+        render();
+      }
+
+      function exportAttendeeCsv() {
+        const headers = ['Registration ID', 'Event', 'Student Name', 'Email', 'Team', 'QR Token', 'Status', 'Certificate ID', 'Verify Hash'];
+        const rows = state.registrations.map((r) => [
+          r.id,
+          r.eventTitle,
+          r.studentName,
+          r.studentEmail,
+          r.teamName,
+          r.qrToken,
+          r.status,
+          r.certificateId || '',
+          r.verifyHash || '',
+        ]);
+        const csv = [headers, ...rows]
+          .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
+          .join('\n');
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `kcet-attendees-${new Date().toISOString().slice(0, 10)}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('Attendee CSV exported.', 'success');
+      }
+
+      function verifyCertificate(inputId) {
+        const query = (inputId || '').trim().toUpperCase();
+        if (!query) {
+          state.verifyResult = { valid: false, message: 'Please enter a Certificate ID or Verification Hash.' };
+          render();
+          return;
+        }
+        const match = state.registrations.find(
+          (r) =>
+            r.certificateId &&
+            (r.certificateId.toUpperCase() === query || (r.verifyHash && r.verifyHash.toUpperCase() === query))
+        );
+        if (match) {
+          const expected = computeVerifyHash(`${match.certificateId}|${match.studentName}|${match.eventTitle}`);
+          const valid = expected === match.verifyHash;
+          state.verifyResult = {
+            valid,
+            record: match,
+            message: valid
+              ? 'Authentic KCET cryptographic signature verified.'
+              : 'Signature mismatch detected.',
+          };
+        } else {
+          state.verifyResult = { valid: false, message: `No certificate found matching "${query}".` };
+        }
+        render();
+      }
+
+      function render() {
+        const app = document.getElementById('app');
+        const clubs = ['ALL', ...new Set(state.events.map((e) => e.clubName))];
+        const filteredEvents = state.events.filter((e) => {
+          const q = state.searchQuery.trim().toLowerCase();
+          const matchQ = !q || e.title.toLowerCase().includes(q) || e.clubName.toLowerCase().includes(q) || e.venue.toLowerCase().includes(q);
+          const matchClub = state.clubFilter === 'ALL' || e.clubName === state.clubFilter;
+          return matchQ && matchClub;
+        });
+
+        const myRegs = state.registrations.filter((r) => r.studentEmail === state.currentUser.email);
+        const totalCapacity = state.events.reduce((acc, e) => acc + e.capacity, 0);
+        const totalRegistered = state.events.reduce((acc, e) => acc + e.registeredCount, 0);
+        const totalCheckedIn = state.registrations.filter((r) => r.status === 'CHECKED_IN').length;
+        const totalCerts = state.registrations.filter((r) => r.certificateId).length;
+
+        app.innerHTML = `
+          <!-- Top Navigation Bar -->
+          <header class="sticky top-0 z-40 glass-panel border-b border-slate-800/80">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <div class="h-10 w-10 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-emerald-400 flex items-center justify-center font-extrabold text-slate-950 shadow-lg">
+                  KC
+                </div>
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="font-bold text-base sm:text-lg tracking-tight text-white">Smart Campus Event</span>
+                    <span class="hidden sm:inline-flex items-center rounded-md bg-indigo-500/15 border border-indigo-400/30 px-2 py-0.5 text-[11px] font-semibold text-indigo-300">KCET</span>
+                  </div>
+                  <p class="text-[11px] text-slate-400">Khalsa College of Engineering &amp; Technology</p>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2.5">
+                <!-- Offline/Online PWA Sync Toggle -->
+                <button id="toggle-online-btn" class="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                  state.isOnline
+                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/25'
+                    : 'bg-amber-500/20 border-amber-400/50 text-amber-200 hover:bg-amber-500/30'
+                }">
+                  <span class="h-2 w-2 rounded-full ${state.isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}"></span>
+                  ${state.isOnline ? 'Online Sync' : 'Offline PWA'}
+                  ${state.offlineQueue.length ? `<span class="ml-1 px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 font-bold mono">${state.offlineQueue.length}</span>` : ''}
+                </button>
+
+                <!-- Role Switcher -->
+                <div class="inline-flex rounded-lg bg-slate-900/90 p-1 border border-slate-700/70">
+                  <button data-role="STUDENT" class="role-btn px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                    state.role === 'STUDENT' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                  }">Student</button>
+                  <button data-role="ORGANIZER" class="role-btn px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                    state.role === 'ORGANIZER' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                  }">Organizer / Admin</button>
+                </div>
+
+                <button id="reset-demo-btn" class="px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-white border border-slate-700/70 hover:bg-slate-800/70 transition cursor-pointer" title="Reset localStorage demo state">
+                  Reset
+                </button>
+              </div>
+            </div>
+
+            <!-- Tabs -->
+            <nav class="max-w-7xl mx-auto px-4 sm:px-6 flex gap-1 overflow-x-auto border-t border-slate-800/60">
+              ${[
+                { id: 'events', label: 'Events Feed' },
+                { id: 'passes', label: `My Passes & Certs (${myRegs.length})` },
+                { id: 'teams', label: `Team Matcher (${state.teams.length})` },
+                { id: 'organizer', label: 'Organizer & QR Gate' },
+              ]
+                .map(
+                  (tab) => `
+                  <button data-tab="${tab.id}" class="tab-btn whitespace-nowrap px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition cursor-pointer ${
+                    state.activeTab === tab.id
+                      ? 'border-indigo-400 text-white'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }">${tab.label}</button>
+                `
+                )
+                .join('')}
+            </nav>
+          </header>
+
+          <!-- Main Content -->
+          <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+            ${!state.isOnline ? `
+              <div class="rounded-xl border border-amber-500/40 bg-amber-950/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div class="text-xs sm:text-sm text-amber-200">
+                  <strong>Offline-First Scanner Active:</strong> Gate QR scans are buffered locally (<span class="mono">${state.offlineQueue.length}</span> pending) until you switch back to Online Sync.
+                </div>
+                <button id="banner-sync-btn" class="px-3 py-1.5 rounded-lg bg-amber-400 text-slate-950 text-xs font-bold hover:bg-amber-300 transition cursor-pointer">
+                  Go Online &amp; Sync
+                </button>
+              </div>
+            ` : ''}
+
+            ${renderActiveTab(filteredEvents, clubs, myRegs, { totalCapacity, totalRegistered, totalCheckedIn, totalCerts })}
+          </main>
+
+          <!-- Registration Modal -->
+          ${state.modal.registerEventId ? renderRegisterModal() : ''}
+
+          <!-- Certificate Preview Modal -->
+          ${state.modal.previewCertRegId ? renderCertModal() : ''}
+        `;
+
+        bindEvents();
+      }
+
+      function renderActiveTab(filteredEvents, clubs, myRegs, metrics) {
+        switch (state.activeTab) {
+          case 'events':
+            return `
+              <div class="grid lg:grid-cols-12 gap-6">
+                <div class="lg:col-span-8 space-y-5">
+                  <div class="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row gap-3">
+                    <input id="event-search" type="text" value="${escapeHtml(state.searchQuery)}" placeholder="Search KCET hackathons, workshops, venues..." class="flex-1 rounded-xl bg-slate-900/90 border border-slate-700/80 px-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-400" />
+                    <select id="club-filter" class="rounded-xl bg-slate-900/90 border border-slate-700/80 px-3.5 py-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-400">
+                      ${clubs.map((c) => `<option value="${escapeHtml(c)}" ${state.clubFilter === c ? 'selected' : ''}>${c === 'ALL' ? 'All KCET Clubs' : escapeHtml(c)}</option>`).join('')}
+                    </select>
+                  </div>
+
+                  <div class="grid sm:grid-cols-2 gap-4">
+                    ${filteredEvents.map((evt) => {
+                      const remaining = Math.max(0, evt.capacity - evt.registeredCount);
+                      const pct = Math.min(100, Math.round((evt.registeredCount / evt.capacity) * 100));
+                      const isFull = remaining === 0;
+                      const alreadyRegistered = myRegs.some((r) => r.eventId === evt.id);
+                      return `
+                        <article class="glass-panel rounded-2xl p-5 flex flex-col justify-between gap-4 hover:border-indigo-400/50 transition">
+                          <div class="space-y-2.5">
+                            <div class="flex items-center justify-between gap-2">
+                              <span class="text-[11px] font-semibold uppercase tracking-wider text-indigo-300 bg-indigo-500/15 border border-indigo-400/25 px-2.5 py-0.5 rounded-full">${escapeHtml(evt.clubName)}</span>
+                              <span class="text-xs text-slate-400 mono">${escapeHtml(evt.date)}</span>
+                            </div>
+                            <h2 class="text-lg font-bold text-white leading-snug">${escapeHtml(evt.title)}</h2>
+                            <p class="text-xs text-slate-400">${escapeHtml(evt.venue)} • ${escapeHtml(evt.time)}</p>
+                          </div>
+
+                          <div class="space-y-3">
+                            <div>
+                              <div class="flex justify-between text-xs mb-1.5">
+                                <span class="text-slate-400">Atomic Seat Counter</span>
+                                <span class="mono font-semibold ${isFull ? 'text-rose-400' : remaining <= 5 ? 'text-amber-300' : 'text-emerald-300'}">${evt.registeredCount}/${evt.capacity} (${remaining} left)</span>
+                              </div>
+                              <div class="h-2 rounded-full bg-slate-800 overflow-hidden">
+                                <div class="h-full transition-all duration-300 ${isFull ? 'bg-rose-500' : pct > 85 ? 'bg-amber-400' : 'bg-emerald-400'}" style="width:${pct}%"></div>
+                              </div>
+                            </div>
+
+                            <div class="flex items-center gap-2">
+                              ${
+                                alreadyRegistered
+                                  ? `<button data-tab-jump="passes" class="flex-1 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-xs font-semibold py-2.5 hover:bg-emerald-500/30 transition cursor-pointer">View Pass</button>`
+                                  : `<button data-open-register="${evt.id}" ${isFull ? 'disabled' : ''} class="flex-1 rounded-xl text-xs font-semibold py-2.5 transition ${
+                                      isFull
+                                        ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                                        : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-lg shadow-indigo-600/25 cursor-pointer'
+                                    }">${isFull ? 'Seat Lock Full' : 'Register & Lock Seat'}</button>`
+                              }
+                            </div>
+                          </div>
+                        </article>
+                      `;
+                    }).join('')}
+                  </div>
+                </div>
+
+                <!-- Live Activity Ticker -->
+                <aside class="lg:col-span-4 space-y-4">
+                  <div class="glass-panel rounded-2xl p-5 space-y-4">
+                    <div class="flex items-center justify-between">
+                      <h3 class="font-bold text-white text-sm flex items-center gap-2">
+                        <span class="h-2 w-2 rounded-full bg-emerald-400 animate-ping"></span>
+                        Live Campus Ticker
+                      </h3>
+                      <span class="text-[11px] text-slate-400 mono">Socket-Sim</span>
+                    </div>
+                    <div class="space-y-2.5">
+                      ${state.activityFeed.map((item) => `
+                        <div class="rounded-xl bg-slate-900/75 border border-slate-800 p-3 text-xs animate-fade-in">
+                          <p class="text-slate-200">${escapeHtml(item.text)}</p>
+                          <p class="text-[11px] text-slate-500 mt-1 mono">${escapeHtml(item.time)}</p>
+                        </div>
+                      `).join('')}
+                    </div>
+                  </div>
+                </aside>
+              </div>
+            `;
+
+          case 'passes':
+            return `
+              <div class="space-y-6">
+                <div class="grid lg:grid-cols-12 gap-6">
+                  <div class="lg:col-span-7 space-y-4">
+                    <h2 class="text-lg font-bold text-white">Issued QR Passes &amp; Certificates</h2>
+                    ${
+                      myRegs.length
+                        ? myRegs.map((reg) => `
+                            <div class="glass-panel rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                              <div class="flex items-center gap-4">
+                                ${renderQrSvg(reg.qrToken, 108)}
+                                <div class="space-y-1">
+                                  <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                                    reg.status === 'CHECKED_IN'
+                                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                                      : 'bg-indigo-500/20 text-indigo-300 border border-indigo-400/30'
+                                  }">${reg.status}</span>
+                                  <h3 class="font-bold text-white text-base">${escapeHtml(reg.eventTitle)}</h3>
+                                  <p class="text-xs text-slate-400">Team: <span class="text-slate-200">${escapeHtml(reg.teamName)}</span> • ${escapeHtml(reg.skills.join(', '))}</p>
+                                  <p class="text-xs mono text-slate-300">QR: ${escapeHtml(reg.qrToken)}</p>
+                                  ${reg.certificateId ? `<p class="text-xs mono text-emerald-300">Cert: ${escapeHtml(reg.certificateId)}</p>` : ''}
+                                </div>
+                              </div>
+                              <div class="flex sm:flex-col gap-2 w-full sm:w-auto">
+                                ${
+                                  reg.certificateId
+                                    ? `<button data-preview-cert="${reg.id}" class="px-3.5 py-2 rounded-xl bg-emerald-500 text-slate-950 text-xs font-bold hover:bg-emerald-400 transition cursor-pointer">Preview Cert</button>`
+                                    : `<span class="text-[11px] text-slate-500 px-2">Cert pending batch issue</span>`
+                                }
+                              </div>
+                            </div>
+                          `).join('')
+                        : `<div class="glass-panel rounded-2xl p-8 text-center text-sm text-slate-400">No passes yet. Register for an event in the Events Feed.</div>`
+                    }
+                  </div>
+
+                  <!-- Interactive Certificate Verifier -->
+                  <div class="lg:col-span-5">
+                    <div class="glass-panel rounded-2xl p-5 space-y-4">
+                      <h3 class="font-bold text-white text-base">Tamper-Proof Certificate Verifier</h3>
+                      <p class="text-xs text-slate-400">Validate any KCET certificate ID or cryptographic hash (e.g., <span class="mono text-slate-200">KCET-SIG-...</span>).</p>
+                      <div class="flex gap-2">
+                        <input id="verify-input" type="text" value="${escapeHtml(state.verifyInput)}" placeholder="Enter Cert ID or Signature..." class="flex-1 rounded-xl bg-slate-900 border border-slate-700 px-3.5 py-2 text-xs mono text-white focus:outline-none focus:border-indigo-400" />
+                        <button id="verify-btn" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer">Verify</button>
+                      </div>
+                      ${
+                        state.verifyResult
+                          ? `<div class="rounded-xl p-4 border text-xs space-y-1 ${
+                              state.verifyResult.valid
+                                ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-200'
+                                : 'bg-rose-950/60 border-rose-500/50 text-rose-200'
+                            }">
+                              <p class="font-bold">${state.verifyResult.valid ? 'VERIFIED AUTHENTIC' : 'VERIFICATION FAILED'}</p>
+                              <p>${escapeHtml(state.verifyResult.message)}</p>
+                              ${
+                                state.verifyResult.record
+                                  ? `<p class="mono pt-1 text-[11px]">${escapeHtml(state.verifyResult.record.studentName)} — ${escapeHtml(state.verifyResult.record.eventTitle)} (${escapeHtml(state.verifyResult.record.verifyHash)})</p>`
+                                  : ''
+                              }
+                            </div>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                </div>
+              </div>
+            `;
+
+          case 'teams':
+            return `
+              <div class="space-y-5">
+                <div class="glass-panel rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 class="text-lg font-bold text-white">Hackathon Team Matcher</h2>
+                    <p class="text-xs text-slate-400">Find teammates with complementary skills for KCET sprints.</p>
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    ${['ALL', 'React', 'Python', 'UI/UX', 'Data/ML'].map((sk) => `
+                      <button data-skill="${sk}" class="skill-filter-btn px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                        state.skillFilter === sk
+                          ? 'bg-indigo-600 border-indigo-400 text-white'
+                          : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
+                      }">${sk === 'ALL' ? 'All Skills' : sk}</button>
+                    `).join('')}
+                  </div>
+                </div>
+
+                <div class="grid md:grid-cols-3 gap-4">
+                  ${state.teams
+                    .filter((t) => state.skillFilter === 'ALL' || t.neededSkills.includes(state.skillFilter))
+                    .map((team) => `
+                      <div class="glass-panel rounded-2xl p-5 flex flex-col justify-between gap-4">
+                        <div class="space-y-2.5">
+                          <div class="flex items-center justify-between">
+                            <span class="text-xs font-semibold text-emerald-300">${escapeHtml(team.eventTitle)}</span>
+                            <span class="text-xs mono text-slate-400">${team.members}/${team.maxMembers}</span>
+                          </div>
+                          <h3 class="text-base font-bold text-white">${escapeHtml(team.name)}</h3>
+                          <p class="text-xs text-slate-400">Lead: ${escapeHtml(team.lead)}</p>
+                          <p class="text-xs text-slate-300">${escapeHtml(team.pitch)}</p>
+                          <div class="flex flex-wrap gap-1.5 pt-1">
+                            ${team.neededSkills.map((s) => `<span class="px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-400/30 text-[11px] text-indigo-200">${escapeHtml(s)}</span>`).join('')}
+                          </div>
+                        </div>
+                        <button data-join-team="${team.id}" class="w-full py-2.5 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                          team.requested
+                            ? 'bg-emerald-500/20 border border-emerald-400/40 text-emerald-200'
+                            : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                        }">${team.requested ? 'Join Request Sent ✓' : 'Send Join Request'}</button>
+                      </div>
+                    `).join('')}
+                </div>
+              </div>
+            `;
+
+          case 'organizer':
+            return `
+              <div class="space-y-6">
+                <!-- Metrics -->
+                <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  ${[
+                    { label: 'Total Seats', val: metrics.totalCapacity, accent: 'text-white' },
+                    { label: 'Registrations', val: metrics.totalRegistered, accent: 'text-indigo-300' },
+                    { label: 'Checked In', val: metrics.totalCheckedIn, accent: 'text-emerald-300' },
+                    { label: 'Certificates Issued', val: metrics.totalCerts, accent: 'text-amber-300' },
+                  ].map((m) => `
+                    <div class="glass-panel rounded-2xl p-4">
+                      <p class="text-xs text-slate-400">${m.label}</p>
+                      <p class="text-2xl font-extrabold mono mt-1 ${m.accent}">${m.val}</p>
+                    </div>
+                  `).join('')}
+                </div>
+
+                <div class="grid lg:grid-cols-12 gap-6">
+                  <!-- QR Gate Scanner & Offline Queue -->
+                  <div class="lg:col-span-6 glass-panel rounded-2xl p-5 space-y-4">
+                    <div class="flex items-center justify-between">
+                      <h3 class="font-bold text-white text-base">Gate QR Check-In Scanner</h3>
+                      <span class="text-xs mono ${state.isOnline ? 'text-emerald-300' : 'text-amber-300'}">${state.isOnline ? 'LIVE LEDGER' : 'OFFLINE BUFFER'}</span>
+                    </div>
+                    <div class="flex gap-2">
+                      <input id="qr-scan-input" type="text" placeholder="Enter QR token (e.g. KCET-QR-8F4A21C9)" class="flex-1 rounded-xl bg-slate-900 border border-slate-700 px-3.5 py-2.5 text-xs mono text-white focus:outline-none focus:border-indigo-400" />
+                      <button id="qr-checkin-btn" class="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold cursor-pointer">Check In</button>
+                    </div>
+
+                    <div class="flex flex-wrap gap-1.5">
+                      ${state.registrations.slice(0, 4).map((r) => `
+                        <button data-quick-qr="${r.qrToken}" class="quick-qr-btn px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[11px] mono text-slate-300 hover:border-indigo-400 cursor-pointer">
+                          ${escapeHtml(r.qrToken)} (${r.status === 'CHECKED_IN' ? '✓' : 'scan'})
+                        </button>
+                      `).join('')}
+                    </div>
+
+                    <div class="border-t border-slate-800 pt-4 space-y-2.5">
+                      <div class="flex items-center justify-between">
+                        <span class="text-xs font-semibold text-amber-200">Offline Sync Queue (${state.offlineQueue.length})</span>
+                        <button id="sync-queue-btn" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer">Sync Queue</button>
+                      </div>
+                      ${
+                        state.offlineQueue.length
+                          ? state.offlineQueue.map((q) => `
+                              <div class="flex items-center justify-between text-xs mono bg-slate-900/80 border border-amber-500/30 rounded-lg px-3 py-2 text-amber-200">
+                                <span>${escapeHtml(q.qrToken)}</span>
+                                <span class="text-[11px] text-slate-400">${escapeHtml(q.scannedAt.slice(11, 19))}</span>
+                              </div>
+                            `).join('')
+                          : `<p class="text-xs text-slate-500">No queued offline scans.</p>`
+                      }
+                    </div>
+                  </div>
+
+                  <!-- Create Event Form -->
+                  <form id="create-event-form" class="lg:col-span-6 glass-panel rounded-2xl p-5 space-y-3.5">
+                    <h3 class="font-bold text-white text-base">Publish New KCET Event</h3>
+                    <input name="title" required placeholder="Event Title (e.g. Robotics Arena 2027)" class="w-full rounded-xl bg-slate-900 border border-slate-700 px-3.5 py-2 text-sm text-white" />
+                    <div class="grid sm:grid-cols-2 gap-3">
+                      <input name="clubName" required value="KCET Tech Hub" class="rounded-xl bg-slate-900 border border-slate-700 px-3.5 py-2 text-sm text-white" />
+                      <input name="venue" required value="Seminar Hall 1" class="rounded-xl bg-slate-900 border border-slate-700 px-3.5 py-2 text-sm text-white" />
+                    </div>
+                    <div class="grid sm:grid-cols-3 gap-3">
+                      <input name="date" type="date" required value="2027-02-10" class="rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm text-white" />
+                      <input name="time" required value="10:00 AM" class="rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm text-white" />
+                      <input name="capacity" type="number" min="5" max="1000" required value="100" class="rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm text-white" />
+                    </div>
+                    <button type="submit" class="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold cursor-pointer">Create Event</button>
+                  </form>
+                </div>
+
+                <!-- Batch Certificates & CSV Export -->
+                <div class="glass-panel rounded-2xl p-5 space-y-4">
+                  <div class="flex flex-wrap items-center justify-between gap-3">
+                    <h3 class="font-bold text-white text-base">Events &amp; Batch Certificate Issuance</h3>
+                    <button id="export-csv-btn" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-semibold text-white cursor-pointer">Export Attendee CSV</button>
+                  </div>
+                  <div class="overflow-x-auto">
+                    <table class="w-full text-left text-xs">
+                      <thead class="text-slate-400 border-b border-slate-800">
+                        <tr>
+                          <th class="py-2.5 pr-4">Event</th>
+                          <th class="py-2.5 pr-4">Club</th>
+                          <th class="py-2.5 pr-4">Seats</th>
+                          <th class="py-2.5 text-right">Certificates</th>
+                        </tr>
+                      </thead>
+                      <tbody class="divide-y divide-slate-800/70">
+                        ${state.events.map((e) => `
+                          <tr>
+                            <td class="py-3 pr-4 font-semibold text-white">${escapeHtml(e.title)}</td>
+                            <td class="py-3 pr-4 text-slate-400">${escapeHtml(e.clubName)}</td>
+                            <td class="py-3 pr-4 mono text-slate-200">${e.registeredCount}/${e.capacity}</td>
+                            <td class="py-3 text-right">
+                              <button data-issue-certs="${e.id}" class="px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                                e.certificatesIssued
+                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                                  : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                              }">${e.certificatesIssued ? 'Re-issue Batch' : 'Issue Certificates'}</button>
+                            </td>
+                          </tr>
+                        `).join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            `;
+        }
+      }
+
+      function renderRegisterModal() {
+        const evt = state.events.find((e) => e.id === state.modal.registerEventId);
+        if (!evt) return '';
+        return `
+          <div class="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4">
+            <form id="register-modal-form" class="glass-panel rounded-2xl max-w-md w-full p-6 space-y-4">
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <p class="text-xs text-indigo-300 font-semibold">${escapeHtml(evt.clubName)}</p>
+                  <h3 class="text-lg font-bold text-white">${escapeHtml(evt.title)}</h3>
+                </div>
+                <button type="button" id="close-reg-modal" class="text-slate-400 hover:text-white text-lg cursor-pointer">✕</button>
+              </div>
+              <div>
+                <label class="block text-xs text-slate-300 mb-1">Team Name</label>
+                <input name="teamName" required value="KCET Builders" class="w-full rounded-xl bg-slate-900 border border-slate-700 px-3.5 py-2 text-sm text-white" />
+              </div>
+              <div>
+                <label class="block text-xs text-slate-300 mb-1.5">Primary Skill Tags</label>
+                <div class="flex flex-wrap gap-2">
+                  ${['React', 'Python', 'UI/UX', 'Data/ML'].map((sk) => `
+                    <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 cursor-pointer">
+                      <input type="checkbox" name="skills" value="${sk}" ${sk === 'React' ? 'checked' : ''} class="accent-indigo-500" />
+                      ${sk}
+                    </label>
+                  `).join('')}
+                </div>
+              </div>
+              <div class="flex justify-end gap-2 pt-2">
+                <button type="button" id="cancel-reg-modal" class="px-4 py-2 rounded-xl text-xs text-slate-300 hover:bg-slate-800 cursor-pointer">Cancel</button>
+                <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer">Confirm Atomic Lock</button>
+              </div>
+            </form>
+          </div>
+        `;
+      }
+
+      function renderCertModal() {
+        const reg = state.registrations.find((r) => r.id === state.modal.previewCertRegId);
+        if (!reg) return '';
+        return `
+          <div class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <div class="glass-panel rounded-2xl max-w-2xl w-full p-6 space-y-5">
+              <div id="cert-print-area" class="rounded-2xl bg-white text-slate-900 p-8 border-4 border-indigo-900/20 space-y-4">
+                <div class="flex items-center justify-between border-b border-slate-200 pb-3">
+                  <div>
+                    <p class="text-[11px] font-bold uppercase tracking-widest text-indigo-700">Khalsa College of Engineering &amp; Technology</p>
+                    <h3 class="text-2xl font-extrabold text-slate-900">Certificate of Participation</h3>
+                  </div>
+                  ${renderQrSvg(reg.certificateId || reg.qrToken, 76)}
+                </div>
+                <p class="text-sm text-slate-600">This certifies that</p>
+                <p class="text-3xl font-extrabold text-slate-900">${escapeHtml(reg.studentName)}</p>
+                <p class="text-sm text-slate-700">representing team <strong>${escapeHtml(reg.teamName)}</strong> participated in <strong>${escapeHtml(reg.eventTitle)}</strong>.</p>
+                <div class="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] mono text-slate-600">
+                  <span>ID: ${escapeHtml(reg.certificateId || '')}</span>
+                  <span>HASH: ${escapeHtml(reg.verifyHash || '')}</span>
+                </div>
+              </div>
+              <div class="flex flex-wrap justify-end gap-2">
+                <button id="print-cert-btn" class="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 text-xs font-bold hover:bg-emerald-400 cursor-pointer">Print / Save PDF</button>
+                <button id="close-cert-modal" class="px-4 py-2 rounded-xl bg-slate-800 text-white text-xs font-semibold hover:bg-slate-700 cursor-pointer">Close</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function bindEvents() {
+        document.querySelectorAll('.tab-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.activeTab = btn.dataset.tab;
+            saveState();
+            render();
+          });
+        });
+
+        document.querySelectorAll('[data-tab-jump]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.activeTab = btn.dataset.tabJump;
+            saveState();
+            render();
+          });
+        });
+
+        document.querySelectorAll('.role-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.role = btn.dataset.role;
+            if (state.role === 'ORGANIZER') state.activeTab = 'organizer';
+            saveState();
+            showToast(`Switched to ${state.role} view.`, 'info');
+            render();
+          });
+        });
+
+        const toggleOnline = document.getElementById('toggle-online-btn');
+        if (toggleOnline) {
+          toggleOnline.addEventListener('click', () => {
+            state.isOnline = !state.isOnline;
+            saveState();
+            showToast(state.isOnline ? 'Online Sync reconnected.' : 'Offline PWA mode enabled.', state.isOnline ? 'success' : 'warn');
+            render();
+          });
+        }
+
+        const bannerSync = document.getElementById('banner-sync-btn');
+        if (bannerSync) {
+          bannerSync.addEventListener('click', () => {
+            state.isOnline = true;
+            syncOfflineQueue();
+          });
+        }
+
+        const resetBtn = document.getElementById('reset-demo-btn');
+        if (resetBtn) {
+          resetBtn.addEventListener('click', () => {
+            localStorage.removeItem(STORAGE_KEY);
+            state = defaultState();
+            showToast('Demo state reset to KCET defaults.', 'info');
+            render();
+          });
+        }
+
+        const searchEl = document.getElementById('event-search');
+        if (searchEl) {
+          searchEl.addEventListener('input', (e) => {
+            state.searchQuery = e.target.value;
+            saveState();
+            render();
+            const nextInput = document.getElementById('event-search');
+            if (nextInput) {
+              nextInput.focus();
+              nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
+            }
+          });
+        }
+
+        const clubEl = document.getElementById('club-filter');
+        if (clubEl) {
+          clubEl.addEventListener('change', (e) => {
+            state.clubFilter = e.target.value;
+            saveState();
+            render();
+          });
+        }
+
+        document.querySelectorAll('[data-open-register]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.modal.registerEventId = btn.dataset.openRegister;
+            render();
+          });
+        });
+
+        const closeReg = document.getElementById('close-reg-modal');
+        const cancelReg = document.getElementById('cancel-reg-modal');
+        if (closeReg) closeReg.addEventListener('click', () => { state.modal.registerEventId = null; render(); });
+        if (cancelReg) cancelReg.addEventListener('click', () => { state.modal.registerEventId = null; render(); });
+
+        const regForm = document.getElementById('register-modal-form');
+        if (regForm) {
+          regForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            const fd = new FormData(regForm);
+            const skills = fd.getAll('skills');
+            registerForEvent(state.modal.registerEventId, fd.get('teamName'), skills);
+          });
+        }
+
+        document.querySelectorAll('[data-preview-cert]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.modal.previewCertRegId = btn.dataset.previewCert;
+            render();
+          });
+        });
+
+        const closeCert = document.getElementById('close-cert-modal');
+        if (closeCert) closeCert.addEventListener('click', () => { state.modal.previewCertRegId = null; render(); });
+
+        const printCert = document.getElementById('print-cert-btn');
+        if (printCert) printCert.addEventListener('click', () => window.print());
+
+        const verifyBtn = document.getElementById('verify-btn');
+        const verifyInput = document.getElementById('verify-input');
+        if (verifyBtn && verifyInput) {
+          verifyBtn.addEventListener('click', () => {
+            state.verifyInput = verifyInput.value;
+            verifyCertificate(verifyInput.value);
+          });
+        }
+
+        document.querySelectorAll('.skill-filter-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.skillFilter = btn.dataset.skill;
+            saveState();
+            render();
+          });
+        });
+
+        document.querySelectorAll('[data-join-team]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const team = state.teams.find((t) => t.id === btn.dataset.joinTeam);
+            if (!team || team.requested) return;
+            team.requested = true;
+            pushActivity(`${state.currentUser.name} requested to join ${team.name}`, 'reg');
+            saveState();
+            showToast(`Join request sent to ${team.name}.`, 'success');
+            render();
+          });
+        });
+
+        const qrBtn = document.getElementById('qr-checkin-btn');
+        const qrInput = document.getElementById('qr-scan-input');
+        if (qrBtn && qrInput) {
+          qrBtn.addEventListener('click', () => processCheckIn(qrInput.value));
+        }
+
+        document.querySelectorAll('.quick-qr-btn').forEach((btn) => {
+          btn.addEventListener('click', () => processCheckIn(btn.dataset.quickQr));
+        });
+
+        const syncBtn = document.getElementById('sync-queue-btn');
+        if (syncBtn) syncBtn.addEventListener('click', syncOfflineQueue);
+
+        const createEvtForm = document.getElementById('create-event-form');
+        if (createEvtForm) {
+          createEvtForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            const fd = new FormData(createEvtForm);
+            const newEvt = {
+              id: 'evt-' + Date.now(),
+              title: fd.get('title'),
+              clubName: fd.get('clubName'),
+              venue: fd.get('venue'),
+              date: fd.get('date'),
+              time: fd.get('time'),
+              capacity: Number(fd.get('capacity')) || 100,
+              registeredCount: 0,
+              checkedInCount: 0,
+              category: 'Campus Event',
+              certificatesIssued: false,
+            };
+            state.events.unshift(newEvt);
+            pushActivity(`Published new event: ${newEvt.title}`, 'info');
+            saveState();
+            showToast(`Created "${newEvt.title}".`, 'success');
+            render();
+          });
+        }
+
+        document.querySelectorAll('[data-issue-certs]').forEach((btn) => {
+          btn.addEventListener('click', () => issueCertificatesForEvent(btn.dataset.issueCerts));
+        });
+
+        const csvBtn = document.getElementById('export-csv-btn');
+        if (csvBtn) csvBtn.addEventListener('click', exportAttendeeCsv);
+      }
+
+      render();
+    })();
+  </script>
+</body>
+</html>
